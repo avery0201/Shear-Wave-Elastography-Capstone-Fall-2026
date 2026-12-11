@@ -1,0 +1,86 @@
+module SD1_adc_capture (
+  output wire adc_clk, // Clock out to AD9226 CLK pin (Pin 2)
+  input wire [11:0] adc_data, // 12-bit parallel bus from AD9226 D0-D11
+  input wire spi_sck, // From ESP32 GPIO 18 (VSPI SCK - Pin 23)
+  output wire spi_miso, // To ESP32 GPIO 19 (VSPI MISO - Pin 25)
+  input wire spi_cs, // From ESP32 GPIO 5 (VSPI CS - Pin 27)
+  output wire data_ready, // To ESP32 GPIO 4 (Handshake - Pin 28)
+  input wire trig_in, // External pulse trigger (Pin 26)
+  output wire led_green, // Onboard green LED (active-low - Pin 40)
+  output wire led_red // Onboard red LED (active-low - Pin 41) 
+);
+// 1. 48 MHz internal high-frequency oscillator
+  wire clk_48m;
+  SB_HFOSC inthosc (
+  .CLKHFPU(1'b1),
+  .CLKHFEN(1'b1),
+  .CLKHF(clk_48m) 
+);
+// 2. Direct 48 MHz -> 48 MSPS sample rate (no clock divider)
+  wire sample_clk = clk_48m;
+  assign adc_clk = sample_clk;
+// 3. Synchronize external signals into 48 MHz domain
+  reg [2:0] sck_sync = 3'b000;
+  reg [2:0] cs_sync = 3'b111;
+  reg [1:0] trig_sync = 2'b00;
+  always @(posedge clk_48m) begin sck_sync <= {sck_sync[1:0], spi_sck};
+  cs_sync <= {cs_sync[1:0], spi_cs};
+  trig_sync <= {trig_sync[0], trig_in};
+end
+  wire adc_tick = 1'b1;
+// One sample per 48 MHz clock cycle (48 MSPS)
+  wire cs_active = ~cs_sync[1];
+  wire cs_falling = (cs_sync[2:1] == 2'b10);
+  wire sck_falling = (sck_sync[2:1] == 2'b10);
+// Latch trigger on rising edge of trig_in (or set triggered <= 1'b1 for
+free-run capture)
+  reg triggered = 1'b0; always @(posedge clk_48m) begin if (trig_sync == 2'b01)
+  triggered <= 1'b1;
+end
+// 4. 2048 x 16-bit Synchronous Block RAM (EBR) Ring Buffer
+  reg [15:0] fifo_mem [0:2047];
+  reg [10:0] wr_ptr = 11'd0;
+  reg [10:0] rd_ptr = 11'd0;
+  reg [11:0] count = 12'd0;
+  reg [15:0] ram_out;
+  wire do_write = triggered && adc_tick && (count < 12'd2048);
+  wire do_read;
+  always @(posedge clk_48m) begin if (do_write) begin fifo_mem[wr_ptr] <=
+{4'b0000, adc_data};
+  wr_ptr <= wr_ptr + 11'd1;
+end
+if (do_read) begin
+  ram_out <= fifo_mem[rd_ptr];
+  rd_ptr <= rd_ptr + 11'd1;
+end
+case ({do_write, do_read})
+  2'b10: count <= count + 12'd1;
+  2'b01: count <= count - 12'd1;
+  default: count <= count;
+end
+case end
+// Track FIFO overflow and drive active-low status LEDs reg overflow_flag =
+1'b0;
+  always @(posedge clk_48m) begin if (triggered && adc_tick && (count ==
+  12'd2048)) overflow_flag <= 1'b1;
+end
+  assign data_ready = (count >= 12'd512);
+  assign led_green = ~data_ready;
+  assign led_red = ~overflow_flag;
+// 5. Continuous Multi-Word SPI Slave Shift Register (SPI Mode 0)
+  reg [15:0] shift_reg = 16'd0;
+  reg [3:0] bit_cnt = 4'd0;
+  assign do_read = (cs_falling || (cs_active && sck_falling && (bit_cnt ==
+4'd15))) && (count > 12'd0); 
+  reg load_shift = 1'b0;
+  always @(posedge clk_48m) begin load_shift <= do_read;
+if (!cs_active) begin bit_cnt <= 4'd0;
+  end
+else if (load_shift) begin shift_reg <= ram_out;
+  end
+else if (sck_falling) begin shift_reg <= {shift_reg[14:0], 1'b0};
+bit_cnt <= bit_cnt + 4'd1;
+  end
+end
+  assign spi_miso = cs_active ? shift_reg[15] : 1'bz;
+endmodule
