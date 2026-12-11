@@ -1,0 +1,82 @@
+#include <SPI.h>
+#include <SD.h>
+// --- Pin Definitions ---
+// Bus 1: VSPI (UPduino v3.1 Slave)
+#define UPDUINO_SCK 18
+#define UPDUINO_MISO 19
+#define UPDUINO_MOSI 23
+#define UPDUINO_CS 5
+#define DATA_READY 4
+// Bus 2: HSPI (MicroSD Card Module)
+#define SD_SCK 14
+#define SD_MISO 27 // Remapped from GPIO 12 to prevent boot strapping issues
+#define SD_MOSI 13
+#define SD_CS 15
+// --- Buffer Configuration ---
+#define CHUNK_SAMPLES 512 // Matches UPduino DATA_READY threshold
+#define BUFFER_SAMPLES 2048 // 2048 * 2 bytes = 4096 bytes (1 SD sector)
+#define MAX_BUFFERS_TO_LOG 250 // 250 * 2048 = 512,000 samples (~1 MB file)
+SPIClass vspi(VSPI);
+SPIClass hspi(HSPI);
+uint16_t sample_buf[BUFFER_SAMPLES];
+uint16_t buf_index = 0;
+uint32_t buffers_written = 0;
+bool logging_done = false;
+File logFile;
+void setup() {
+Serial.begin(921600); // <--- 1. Updated baud rate for fast Serial Plotter streaming
+delay(500);
+pinMode(UPDUINO_CS, OUTPUT);
+digitalWrite(UPDUINO_CS, HIGH);
+pinMode(DATA_READY, INPUT);
+// 1. Initialize VSPI for UPduino
+vspi.begin(UPDUINO_SCK, UPDUINO_MISO, UPDUINO_MOSI, UPDUINO_CS);
+// 2. Initialize HSPI for MicroSD Card
+hspi.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
+if (!SD.begin(SD_CS, hspi, 4000000)) {
+Serial.println("ERROR: SD Card mount failed! Check wiring and 5V/3.3V VCC.");
+while (1) delay(100);
+}
+// Remove old log file if it exists and open a fresh binary file
+if (SD.exists("/adc_log.bin")) {
+SD.remove("/adc_log.bin");
+}
+logFile = SD.open("/adc_log.bin", FILE_WRITE);
+if (!logFile) {
+Serial.println("ERROR: Failed to open /adc_log.bin for writing.");
+while (1) delay(100);
+}
+Serial.println("SD Card ready. Waiting for UPduino DATA_READY...");
+}
+void readChunkFromUpduino(uint16_t* dest, size_t num_samples) {
+// 12 MHz SPI clock (safely sampled by UPduino's 48 MHz internal clock)
+vspi.beginTransaction(SPISettings(4000000, MSBFIRST, SPI_MODE0));
+digitalWrite(UPDUINO_CS, LOW);
+delayMicroseconds(1); // Allow 1 cycle for FPGA EBR prefetch on CS falling edge
+for (size_t i = 0; i < num_samples; i++) {
+dest[i] = vspi.transfer16(0x0000);
+}
+digitalWrite(UPDUINO_CS, HIGH);
+vspi.endTransaction();
+}
+void loop() {
+if (logging_done) return;
+// Poll DATA_READY from UPduino Pin 28
+if (digitalRead(DATA_READY) == HIGH) {
+readChunkFromUpduino(&sample_buf[buf_index], CHUNK_SAMPLES);
+Serial.println(sample_buf[buf_index]); // <--- 2. Added live Serial Plotter output here
+buf_index += CHUNK_SAMPLES;
+// Once 2,048 samples (4,096 bytes) are collected, flush to SD card
+if (buf_index >= BUFFER_SAMPLES) {
+logFile.write((const uint8_t*)sample_buf, BUFFER_SAMPLES * sizeof(uint16_t));
+buf_index = 0;
+buffers_written++;
+// Flush metadata periodically and stop once target capture size is reached
+if (buffers_written >= MAX_BUFFERS_TO_LOG) {
+logFile.close();
+logging_done = true;
+Serial.println("Capture complete! Saved 512,000 samples to /adc_log.bin.");
+}
+}
+}
+}
